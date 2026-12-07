@@ -70,6 +70,8 @@ const server = http.createServer(async (req, res) => {
       testConnect('www.facebook.com', 443),
       testConnect('www.whatismyip.com', 443),
       testConnect('example.com', 443),
+      testConnect('serveo.net', 22),
+      testConnect('bore.pub', 7835),
     ]);
     // UPnP test: does the home router answer SSDP as an Internet Gateway Device?
     // If yes, the proxy can open port 8899 itself (no router login needed).
