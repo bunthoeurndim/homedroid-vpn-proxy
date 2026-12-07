@@ -105,7 +105,7 @@ const server = http.createServer(async (req, res) => {
     // ?all=1 proxies everything; default proxies only the listed domains + dashboard.
     const all = req.url.includes('all=1');
     const list = ["homedroid.bunthoeurn-dim.site", "facebook.com", "fbcdn.net", "fb.com", "whatismyip.com", "api.ipify.org"];
-    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "192.168.18.132") return "HTTPS vpn.bunthoeurn-dim.site:443";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTPS vpn.bunthoeurn-dim.site:443";\n  }\n  ${all ? 'return "HTTPS vpn.bunthoeurn-dim.site:443";' : 'return "DIRECT";'}\n}`;
+    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "192.168.18.132") return "HTTP vpn.bunthoeurn-dim.site:80";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTP vpn.bunthoeurn-dim.site:80";\n  }\n  ${all ? 'return "HTTP vpn.bunthoeurn-dim.site:80";' : 'return "DIRECT";'}\n}`;
     res.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig' });
     res.end(pac);
     return;
