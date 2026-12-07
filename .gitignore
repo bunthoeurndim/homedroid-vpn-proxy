@@ -1,0 +1,10 @@
+# Never commit credentials, binaries, or local build artifacts.
+node_modules/
+.env
+*.log
+*.zip
+bore
+bore.tar.gz
+relay.json
+*credentials*.txt
+*.proxy-password.txt
