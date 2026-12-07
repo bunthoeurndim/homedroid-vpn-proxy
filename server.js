@@ -1,0 +1,79 @@
+// Homedroid VPN proxy — Node, zero deps. HTTP + CONNECT, Basic Auth.
+// Allows: public internet + only 192.168.18.132 (Homedroid dashboard host) on LAN.
+// Blocks all other private ranges to prevent SSRF if credentials leak.
+const http = require('http');
+const net = require('net');
+const { URL } = require('url');
+const os = require('os');
+
+const PORT = parseInt(process.env.PORT || '8899', 10);
+const USER = process.env.PROXY_USER || 'naomi';
+const PASS = process.env.PROXY_PASS || '';
+if (!PASS) { console.error('PROXY_PASS required'); process.exit(1); }
+
+function isPrivateIp(ip) {
+  if (!ip) return false;
+  if (ip === '192.168.18.132') return false; // allowed LAN host
+  return ip.startsWith('10.') || ip.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(ip) ||
+    ip.startsWith('127.') || ip === '::1' || ip.startsWith('fc') || ip.startsWith('fd');
+}
+function checkAuth(req, res) {
+  const h = req.headers['proxy-authorization'] || req.headers['authorization'] || '';
+  const expected = 'Basic ' + Buffer.from(USER + ':' + PASS).toString('base64');
+  if (h !== expected) {
+    res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="Homedroid VPN"', 'Content-Type': 'text/plain' });
+    res.end('Proxy auth required');
+    return false;
+  }
+  return true;
+}
+function lanReachable() {
+  return new Promise((resolve) => {
+    const s = net.connect({ host: '192.168.18.132', port: 8800, timeout: 2000 });
+    s.on('connect', () => { s.end(); resolve(true); });
+    s.on('error', () => resolve(false));
+    s.on('timeout', () => { s.destroy(); resolve(false); });
+  });
+}
+const server = http.createServer(async (req, res) => {
+  if (req.url === '/health' || req.url === '/__health') {
+    const ifs = os.networkInterfaces();
+    const ips = Object.values(ifs).flat().filter(Boolean).map(i => i.address);
+    const onWifi = ips.some(a => a.startsWith('192.168.'));
+    const lan = await lanReachable();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', onWifi, lanReachable: lan, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
+    return;
+  }
+  if (!checkAuth(req, res)) return;
+  let target;
+  try { target = new URL(req.url); } catch { res.writeHead(400); res.end('Bad URL'); return; }
+  if (target.protocol !== 'http:') { res.writeHead(400); res.end('Only http: via this path (https uses CONNECT)'); return; }
+  if (isPrivateIp(target.hostname) && target.hostname !== '192.168.18.132') { res.writeHead(403); res.end('Private host blocked'); return; }
+  const headers = { ...req.headers };
+  delete headers['proxy-authorization']; delete headers['authorization'];
+  headers.host = target.host;
+  const p = http.request({ host: target.hostname, port: target.port || 80, path: target.pathname + target.search, method: req.method, headers }, (pr) => {
+    res.writeHead(pr.statusCode, pr.headers); pr.pipe(res);
+  });
+  p.on('error', (e) => { res.writeHead(502); res.end('Upstream error: ' + e.message); });
+  req.pipe(p);
+});
+server.on('connect', (req, socket, head) => {
+  const [host, portStr] = (req.url || '').split(':');
+  const port = parseInt(portStr || '443', 10);
+  // Auth for CONNECT: header is proxy-authorization
+  const h = req.headers['proxy-authorization'] || '';
+  const expected = 'Basic ' + Buffer.from(USER + ':' + PASS).toString('base64');
+  if (h !== expected) { socket.write('HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm="Homedroid VPN"\r\n\r\n'); socket.end(); return; }
+  if (isPrivateIp(host)) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.end(); return; }
+  const upstream = net.connect({ host, port }, () => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head && head.length) upstream.write(head);
+    socket.pipe(upstream); upstream.pipe(socket);
+  });
+  upstream.on('error', () => { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); socket.end(); });
+  socket.on('error', () => upstream.destroy());
+});
+server.listen(PORT, '0.0.0.0', () => console.log(`homedroid-vpn-proxy listening on ${PORT}`));

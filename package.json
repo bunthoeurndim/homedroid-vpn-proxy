@@ -1,0 +1,1 @@
+{"description":"Homedroid VPN forward proxy: HTTP + CONNECT, Basic Auth, LAN allowlist 192.168.18.132 only","engines":{"node":">=18"},"main":"server.js","name":"homedroid-vpn-proxy","scripts":{"start":"node server.js"},"version":"1.0.0"}
