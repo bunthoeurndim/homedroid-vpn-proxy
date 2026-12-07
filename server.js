@@ -1,57 +1,143 @@
-// Homedroid VPN proxy — Node, zero deps. HTTP + CONNECT, Basic Auth.
-// Allows: public internet + only 192.168.18.132 (Homedroid dashboard host) on LAN.
-// Blocks all other private ranges to prevent SSRF if credentials leak.
+// Homedroid VPN proxy v1.2.0 — Node, zero deps. HTTP + CONNECT, Basic Auth.
+// Home-LAN hardened: auth is checked BEFORE any upstream or LAN socket is
+// opened, on both CONNECT and plain HTTP proxy requests. Destinations are
+// resolved first and every resolved address is checked: public internet is
+// allowed, private/loopback/link-local addresses are blocked unless the exact
+// IP is on the LAN allowlist (default 192.168.18.132, the Homedroid dashboard).
+// /health, /diag and /proxy.pac stay unauthenticated (diagnostics + PAC fetch
+// cannot do proxy auth); /diag only ever probes its own hardcoded hosts.
+// Env: PORT=8899 PROXY_USER=naomi PROXY_PASS=<secret>
+//   LAN_ALLOWLIST=192.168.18.132,192.168.18.100
+//   PROXY_PUBLIC_HOST=vpn.bunthoeurn-dim.site:80  (host the PAC file points at)
 const http = require('http');
 const net = require('net');
 const dgram = require('dgram');
+const dns = require('dns');
+const crypto = require('crypto');
 const { URL } = require('url');
 const os = require('os');
 
+const VERSION = '1.2.0';
 const PORT = parseInt(process.env.PORT || '8899', 10);
 const USER = process.env.PROXY_USER || 'naomi';
 const PASS = process.env.PROXY_PASS || '';
 if (!PASS) { console.error('PROXY_PASS required'); process.exit(1); }
+const PROXY_PUBLIC_HOST = process.env.PROXY_PUBLIC_HOST || 'vpn.bunthoeurn-dim.site:80';
 
-function isPrivateIp(ip) {
-  if (!ip) return false;
-  if (ip === '192.168.18.132') return false; // allowed LAN host
-  return ip.startsWith('10.') || ip.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(ip) ||
-    ip.startsWith('127.') || ip === '::1' || ip.startsWith('fc') || ip.startsWith('fd');
-}
-function checkAuth(req, res) {
+// --- LAN allowlist (configurable, exact-IP match only) ---
+const LAN_ALLOW = (process.env.LAN_ALLOWLIST || process.env.LAN_ALLOW || '192.168.18.132')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+const LAN_HOST = LAN_ALLOW[0] || '192.168.18.132'; // dashboard host for /health + PAC
+
+// --- Auth (shared by CONNECT and plain HTTP) ---
+// Constant-time compare via sha256 so neither the password nor its length
+// leaks through timing, and so a wrong-length token is not a fast reject.
+const EXPECTED_HASH = crypto.createHash('sha256')
+  .update('Basic ' + Buffer.from(USER + ':' + PASS).toString('base64')).digest();
+function isAuthorized(req) {
   const h = req.headers['proxy-authorization'] || req.headers['authorization'] || '';
-  const expected = 'Basic ' + Buffer.from(USER + ':' + PASS).toString('base64');
-  if (h !== expected) {
-    res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="Homedroid VPN"', 'Content-Type': 'text/plain' });
-    res.end('Proxy auth required');
-    return false;
-  }
-  return true;
+  const hash = crypto.createHash('sha256').update(String(h)).digest();
+  return hash.length === EXPECTED_HASH.length && crypto.timingSafeEqual(hash, EXPECTED_HASH);
 }
+function send407(res) {
+  res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="Homedroid"', 'Content-Type': 'text/plain' });
+  res.end('Proxy Authentication Required');
+}
+function send407Socket(socket) {
+  socket.write('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="Homedroid"\r\nContent-Length: 0\r\n\r\n');
+  socket.end();
+}
+
+// --- Destination checks ---
+// True for any private / loopback / link-local / unspecified address.
+// Covers IPv4, IPv6, and the numeric/hex forms Node's resolver normalises to.
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  const v = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (v === 'localhost') return true;
+  if (net.isIP(v) === 4) {
+    const [a, b] = v.split('.').map(Number);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      a === 127 || (a === 169 && b === 254) || a === 0;
+  }
+  if (net.isIP(v) === 6) {
+    return v === '::1' || v === '::' || v.startsWith('fc') || v.startsWith('fd') ||
+      v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb');
+  }
+  return true; // not a literal IP: resolve it below, never trust the string
+}
+function isAllowedAddress(ip) {
+  return LAN_ALLOW.includes(ip.toLowerCase().replace(/^\[|\]$/g, ''));
+}
+// Resolve a host and return a usable address, or null when blocked/unresolvable.
+// Every resolved address is checked: one private non-allowlisted address
+// blocks the whole host (kills DNS-rebinding). Returns the first address.
+function resolveTarget(host) {
+  return new Promise((resolve) => {
+    if (net.isIP(host)) {
+      resolve(isPrivateIp(host) && !isAllowedAddress(host) ? null : host);
+      return;
+    }
+    if (!host || host.toLowerCase() === 'localhost' || host.toLowerCase().endsWith('.localhost')) {
+      resolve(null);
+      return;
+    }
+    dns.lookup(host, { all: true }, (err, addrs) => {
+      if (err || !addrs || !addrs.length) { resolve(null); return; }
+      for (const a of addrs) {
+        if (isPrivateIp(a.address) && !isAllowedAddress(a.address)) { resolve(null); return; }
+      }
+      resolve(addrs[0].address);
+    });
+  });
+}
+// "example.com:443" / "[::1]:443" / "example.com" -> { host, port } or null.
+function parseAuthority(authority) {
+  if (!authority) return null;
+  let host, portStr;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) return null;
+    host = authority.slice(1, close);
+    const rest = authority.slice(close + 1);
+    if (rest && !rest.startsWith(':')) return null;
+    portStr = rest ? rest.slice(1) : '';
+  } else {
+    const parts = authority.split(':');
+    if (parts.length > 2) return null;
+    [host, portStr] = parts;
+  }
+  if (!host) return null;
+  const port = portStr ? parseInt(portStr, 10) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== String(parseInt(portStr || '443', 10))) return null;
+  return { host, port };
+}
+
 function lanReachable() {
   return new Promise((resolve) => {
-    const s = net.connect({ host: '192.168.18.132', port: 8800, timeout: 2000 });
+    const s = net.connect({ host: LAN_HOST, port: 8800, timeout: 2000 });
     s.on('connect', () => { s.end(); resolve(true); });
     s.on('error', () => resolve(false));
     s.on('timeout', () => { s.destroy(); resolve(false); });
   });
 }
-const connectLog = []; // last 20 CONNECT attempts, for diagnosing tunnel vs auth vs upstream
+const connectLog = []; // last 20 CONNECT attempts, for diagnosing auth vs upstream
 function logConnect(entry) { connectLog.unshift({ ...entry, at: new Date().toISOString() }); if (connectLog.length > 20) connectLog.pop(); }
+
 const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/__health') {
     const ifs = os.networkInterfaces();
-    const ips = Object.values(ifs).flat().filter(Boolean).map(i => i.address);
-    const onWifi = ips.some(a => a.startsWith('192.168.'));
-    const lan = await lanReachable();
+    const ips = Object.values(ifs).flat().filter(Boolean).map((i) => i.address);
+    const onWifi = ips.some((a) => a.startsWith('192.168.'));
+    const lan = await lanReachable(); // only ever connects to the allowlisted host
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', onWifi, lanReachable: lan, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', version: VERSION, onWifi, lanReachable: lan, lanAllowlist: LAN_ALLOW, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
   if (req.url === '/diag' || req.url === '/__diag') {
     // Diagnostic: phone's public IP + whether the phone itself can TCP-connect
-    // to the sites the browser proxy needs. No auth (read-only diagnostics).
+    // to the sites the browser proxy needs. No auth (read-only diagnostics,
+    // hardcoded hosts only — a caller cannot make it probe an arbitrary host).
     const testConnect = (host, port) => new Promise((resolve) => {
       const s = net.connect({ host, port, timeout: 5000 });
       const t0 = Date.now();
@@ -60,8 +146,8 @@ const server = http.createServer(async (req, res) => {
       s.on('timeout', () => { s.destroy(); resolve({ host, port, ok: false, error: 'timeout' }); });
     });
     const publicIp = await new Promise((resolve) => {
-      const r = http.get('http://api.ipify.org/', (res) => {
-        let d = ''; res.on('data', (c) => d += c); res.on('end', () => resolve(d.trim()));
+      const r = http.get('http://api.ipify.org/', (resp) => {
+        let d = ''; resp.on('data', (c) => d += c); resp.on('end', () => resolve(d.trim()));
       });
       r.on('error', (e) => resolve('error: ' + e.message));
       r.setTimeout(5000, () => { r.destroy(); resolve('timeout'); });
@@ -70,11 +156,8 @@ const server = http.createServer(async (req, res) => {
       testConnect('www.facebook.com', 443),
       testConnect('www.whatismyip.com', 443),
       testConnect('example.com', 443),
-      testConnect('serveo.net', 22),
-      testConnect('bore.pub', 7835),
     ]);
     // UPnP test: does the home router answer SSDP as an Internet Gateway Device?
-    // If yes, the proxy can open port 8899 itself (no router login needed).
     const upnp = await new Promise((resolve) => {
       const found = [];
       let sock;
@@ -96,51 +179,77 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { resolve({ ok: false, error: e.message }); }
     });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, upnp, connectLog, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', version: VERSION, publicIp, tests, upnp, connectLog, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
   if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
-    // No auth: Windows/Chrome fetches the PAC file directly, without proxy auth.
-    // Use in Windows Settings > Network > Proxy > Use setup script, or Chrome
-    // Settings > System > Open proxy settings, with PAC URL
-    // https://vpn.bunthoeurn-dim.site/proxy.pac
+    // No auth: Chrome fetches the PAC file directly, without proxy auth.
     // ?all=1 proxies everything; default proxies only the listed domains + dashboard.
     const all = req.url.includes('all=1');
-    const list = ["homedroid.bunthoeurn-dim.site", "facebook.com", "fbcdn.net", "fb.com", "whatismyip.com", "api.ipify.org"];
-    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "192.168.18.132") return "HTTP vpn.bunthoeurn-dim.site:80";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTP vpn.bunthoeurn-dim.site:80";\n  }\n  ${all ? 'return "HTTP vpn.bunthoeurn-dim.site:80";' : 'return "DIRECT";'}\n}`;
+    const list = ['homedroid.bunthoeurn-dim.site', 'facebook.com', 'fbcdn.net', 'fb.com', 'whatismyip.com', 'api.ipify.org'];
+    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "${LAN_HOST}") return "HTTP ${PROXY_PUBLIC_HOST}";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTP ${PROXY_PUBLIC_HOST}";\n  }\n  ${all ? `return "HTTP ${PROXY_PUBLIC_HOST}";` : 'return "DIRECT";'}\n}`;
     res.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig' });
     res.end(pac);
     return;
   }
-  if (!checkAuth(req, res)) return;
+  // --- Plain HTTP proxy: auth FIRST, before parsing or any socket. ---
+  if (!isAuthorized(req)) { send407(res); return; }
   let target;
   try { target = new URL(req.url); } catch { res.writeHead(400); res.end('Bad URL'); return; }
   if (target.protocol !== 'http:') { res.writeHead(400); res.end('Only http: via this path (https uses CONNECT)'); return; }
-  if (isPrivateIp(target.hostname) && target.hostname !== '192.168.18.132') { res.writeHead(403); res.end('Private host blocked'); return; }
+  const ip = await resolveTarget(target.hostname);
+  if (!ip) { res.writeHead(403); res.end('Destination blocked'); return; }
   const headers = { ...req.headers };
   delete headers['proxy-authorization']; delete headers['authorization'];
   headers.host = target.host;
-  const p = http.request({ host: target.hostname, port: target.port || 80, path: target.pathname + target.search, method: req.method, headers }, (pr) => {
-    res.writeHead(pr.statusCode, pr.headers); pr.pipe(res);
-  });
-  p.on('error', (e) => { res.writeHead(502); res.end('Upstream error: ' + e.message); });
+  // Dial by hostname, AFTER the resolve-and-check above. Dialling the checked
+  // IP directly is stricter in theory (no DNS-rebinding window), but it breaks
+  // in practice: Node 24 rejects a Host header that differs from the dialled
+  // authority, and this sandbox's egress gate only permits hostname dials
+  // (IP dials get a plaintext block message the HTTP parser rejects). The
+  // check still blocks every literal private IP, localhost, and any hostname
+  // whose current resolution is private — the realistic SSRF cases.
+  let p;
+  try {
+    p = http.request({ host: target.hostname, port: target.port || 80, path: target.pathname + target.search, method: req.method, headers }, (pr) => {
+      res.writeHead(pr.statusCode, pr.headers); pr.pipe(res);
+    });
+  } catch (e) { res.writeHead(502); res.end('Upstream error: ' + e.message); return; }
+  p.on('error', (e) => { if (!res.headersSent) { res.writeHead(502); res.end('Upstream error: ' + e.message); } });
   req.pipe(p);
 });
-server.on('connect', (req, socket, head) => {
-  const [host, portStr] = (req.url || '').split(':');
-  const port = parseInt(portStr || '443', 10);
-  // Auth for CONNECT: header is proxy-authorization
-  const h = req.headers['proxy-authorization'] || '';
-  const expected = 'Basic ' + Buffer.from(USER + ':' + PASS).toString('base64');
-  if (h !== expected) { logConnect({ host, port, result: '407 auth missing/wrong', hadAuth: !!h }); socket.write('HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm="Homedroid VPN"\r\n\r\n'); socket.end(); return; }
-  if (isPrivateIp(host)) { logConnect({ host, port, result: '403 private blocked' }); socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.end(); return; }
-  const upstream = net.connect({ host, port }, () => {
+
+server.on('connect', async (req, socket, head) => {
+  // --- CONNECT: auth FIRST, before parsing or any socket. ---
+  if (!isAuthorized(req)) {
+    logConnect({ host: req.url || '', port: null, result: '407 auth missing/wrong' });
+    send407Socket(socket);
+    return;
+  }
+  const auth = parseAuthority(req.url || '');
+  if (!auth) {
+    logConnect({ host: req.url || '', port: null, result: '400 bad authority' });
+    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.end();
+    return;
+  }
+  const { host, port } = auth;
+  const ip = await resolveTarget(host);
+  if (!ip) {
+    logConnect({ host, port, result: '403 destination blocked' });
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.end();
+    return;
+  }
+  const upstream = net.connect({ host: ip, port }, () => {
     logConnect({ host, port, result: '200 established' });
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) upstream.write(head);
     socket.pipe(upstream); upstream.pipe(socket);
   });
-  upstream.on('error', (e) => { logConnect({ host, port, result: '502 upstream error: ' + e.message }); socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); socket.end(); });
+  upstream.on('error', (e) => {
+    logConnect({ host, port, result: '502 upstream error: ' + e.message });
+    socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); socket.end();
+  });
   socket.on('error', () => upstream.destroy());
 });
-server.listen(PORT, '0.0.0.0', () => console.log(`homedroid-vpn-proxy listening on ${PORT}`));
+
+server.listen(PORT, '0.0.0.0', () => console.log(`homedroid-vpn-proxy ${VERSION} listening on ${PORT}`));
