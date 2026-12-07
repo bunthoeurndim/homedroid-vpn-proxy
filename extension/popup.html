@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><style>body{width:300px;font:14px system-ui;padding:12px}button{width:100%;padding:10px;margin:4px 0}input,textarea{width:100%;box-sizing:border-box;margin:4px 0;padding:6px}small{color:#666}.on{background:#1a7f37;color:#fff;border:0;border-radius:6px}.off{background:#eee;border:1px solid #ccc;border-radius:6px}#status{margin:6px 0}</style>
+<h3>Homedroid VPN</h3><div id="status">…</div>
+<button id="toggle" class="off">Turn ON</button>
+<label><input type="radio" name="mode" value="all"> All Chrome traffic</label><br>
+<label><input type="radio" name="mode" value="specific" checked> Specific domains only</label>
+<textarea id="domains" rows="4" placeholder="one domain per line, e.g. facebook.com — no https://, no / at the end"></textarea>
+<small>Dashboard 192.168.18.132 is always via VPN when ON.</small>
+<input id="pass" type="password" placeholder="Proxy password">
+<button id="save">Save</button>
+<button id="dash">Open Homedroid dashboard</button>
+<button id="ip">Check my exit IP</button><div id="ipOut"></div>
+<script src="popup.js"></script>

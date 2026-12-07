@@ -1,0 +1,23 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Homedroid VPN"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "description": "Route Chrome through your Homedroid at home \u2014 all traffic or specific domains, plus Homedroid dashboard on LAN.",
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "manifest_version": 3,
+  "name": "Homedroid VPN",
+  "permissions": [
+    "proxy",
+    "storage",
+    "webRequest",
+    "webRequestAuthProvider",
+    "tabs"
+  ],
+  "version": "1.0.9"
+}
