@@ -46,6 +46,19 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', onWifi, lanReachable: lan, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
+  if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
+    // No auth: Windows/Chrome fetches the PAC file directly, without proxy auth.
+    // Use in Windows Settings > Network > Proxy > Use setup script, or Chrome
+    // Settings > System > Open proxy settings, with PAC URL
+    // https://vpn.bunthoeurn-dim.site/proxy.pac
+    // ?all=1 proxies everything; default proxies only the listed domains + dashboard.
+    const all = req.url.includes('all=1');
+    const list = ["homedroid.bunthoeurn-dim.site", "facebook.com", "fbcdn.net", "fb.com", "whatismyip.com", "api.ipify.org"];
+    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "192.168.18.132") return "HTTPS vpn.bunthoeurn-dim.site:443";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTPS vpn.bunthoeurn-dim.site:443";\n  }\n  ${all ? 'return "HTTPS vpn.bunthoeurn-dim.site:443";' : 'return "DIRECT";'}\n}`;
+    res.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig' });
+    res.end(pac);
+    return;
+  }
   if (!checkAuth(req, res)) return;
   let target;
   try { target = new URL(req.url); } catch { res.writeHead(400); res.end('Bad URL'); return; }
