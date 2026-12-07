@@ -3,6 +3,7 @@
 // Blocks all other private ranges to prevent SSRF if credentials leak.
 const http = require('http');
 const net = require('net');
+const dgram = require('dgram');
 const { URL } = require('url');
 const os = require('os');
 
@@ -70,8 +71,30 @@ const server = http.createServer(async (req, res) => {
       testConnect('www.whatismyip.com', 443),
       testConnect('example.com', 443),
     ]);
+    // UPnP test: does the home router answer SSDP as an Internet Gateway Device?
+    // If yes, the proxy can open port 8899 itself (no router login needed).
+    const upnp = await new Promise((resolve) => {
+      const found = [];
+      let sock;
+      try { sock = dgram.createSocket('udp4'); } catch (e) { resolve({ ok: false, error: e.message }); return; }
+      sock.on('message', (msg, rinfo) => {
+        const s = msg.toString();
+        if (/upnp:rootdevice/i.test(s) || /InternetGatewayDevice/i.test(s) || /WANIPConnection/i.test(s)) {
+          const loc = (s.match(/LOCATION:\s*(.+)/i) || [])[1];
+          found.push({ from: rinfo.address + ':' + rinfo.port, location: (loc || '').trim() });
+        }
+      });
+      sock.on('error', () => { try { sock.close(); } catch {} resolve({ ok: false, error: 'socket error', found }); });
+      try {
+        sock.bind(() => {
+          const msearch = 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ns=01"\r\nMX: 3\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n';
+          sock.send(msearch, 1900, '239.255.255.250');
+          setTimeout(() => { try { sock.close(); } catch {} resolve({ ok: found.length > 0, found }); }, 4000);
+        });
+      } catch (e) { resolve({ ok: false, error: e.message }); }
+    });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, connectLog, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, upnp, connectLog, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
   if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
