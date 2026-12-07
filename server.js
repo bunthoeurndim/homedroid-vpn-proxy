@@ -46,6 +46,32 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', onWifi, lanReachable: lan, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
+  if (req.url === '/diag' || req.url === '/__diag') {
+    // Diagnostic: phone's public IP + whether the phone itself can TCP-connect
+    // to the sites the browser proxy needs. No auth (read-only diagnostics).
+    const testConnect = (host, port) => new Promise((resolve) => {
+      const s = net.connect({ host, port, timeout: 5000 });
+      const t0 = Date.now();
+      s.on('connect', () => { s.end(); resolve({ host, port, ok: true, ms: Date.now() - t0 }); });
+      s.on('error', (e) => resolve({ host, port, ok: false, error: e.message }));
+      s.on('timeout', () => { s.destroy(); resolve({ host, port, ok: false, error: 'timeout' }); });
+    });
+    const publicIp = await new Promise((resolve) => {
+      const r = http.get('http://api.ipify.org/', (res) => {
+        let d = ''; res.on('data', (c) => d += c); res.on('end', () => resolve(d.trim()));
+      });
+      r.on('error', (e) => resolve('error: ' + e.message));
+      r.setTimeout(5000, () => { r.destroy(); resolve('timeout'); });
+    });
+    const tests = await Promise.all([
+      testConnect('www.facebook.com', 443),
+      testConnect('www.whatismyip.com', 443),
+      testConnect('example.com', 443),
+    ]);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, uptimeSec: Math.floor(process.uptime()) }));
+    return;
+  }
   if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
     // No auth: Windows/Chrome fetches the PAC file directly, without proxy auth.
     // Use in Windows Settings > Network > Proxy > Use setup script, or Chrome
