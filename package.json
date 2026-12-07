@@ -6,6 +6,7 @@
   "main": "server.js",
   "name": "homedroid-vpn-proxy",
   "scripts": {
+    "build": "node scripts/install-bore.js",
     "start": "node server.js"
   },
   "version": "1.2.0"
