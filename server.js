@@ -1,4 +1,4 @@
-// Homedroid VPN proxy v1.2.0 — Node, zero deps. HTTP + CONNECT, Basic Auth.
+// Homedroid VPN proxy v1.2.1 — Node, zero deps. HTTP + CONNECT, Basic Auth + Bore tunnel.
 // Home-LAN hardened: auth is checked BEFORE any upstream or LAN socket is
 // opened, on both CONNECT and plain HTTP proxy requests. Destinations are
 // resolved first and every resolved address is checked: public internet is
@@ -8,7 +8,9 @@
 // cannot do proxy auth); /diag only ever probes its own hardcoded hosts.
 // Env: PORT=8899 PROXY_USER=naomi PROXY_PASS=<secret>
 //   LAN_ALLOWLIST=192.168.18.132,192.168.18.100
-//   PROXY_PUBLIC_HOST=vpn.bunthoeurn-dim.site:80  (host the PAC file points at)
+//   PROXY_PUBLIC_HOST=vpn.bunthoeurn-dim.site:80  (fallback host if bore not active)
+//   BORE_SERVER=bore.pub  BORE_SECRET=<optional>
+//   GITHUB_GIST_ID=<optional>  GITHUB_TOKEN=<optional>
 const http = require('http');
 const net = require('net');
 const dgram = require('dgram');
@@ -16,13 +18,21 @@ const dns = require('dns');
 const crypto = require('crypto');
 const { URL } = require('url');
 const os = require('os');
+const { startBoreSupervisor, boreState } = require('./scripts/bore-supervisor');
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const PORT = parseInt(process.env.PORT || '8899', 10);
 const USER = process.env.PROXY_USER || 'naomi';
 const PASS = process.env.PROXY_PASS || '';
 if (!PASS) { console.error('PROXY_PASS required'); process.exit(1); }
 const PROXY_PUBLIC_HOST = process.env.PROXY_PUBLIC_HOST || 'vpn.bunthoeurn-dim.site:80';
+
+function getActiveProxyHost() {
+  if (boreState && boreState.running && boreState.host && boreState.port) {
+    return `${boreState.host}:${boreState.port}`;
+  }
+  return PROXY_PUBLIC_HOST;
+}
 
 // --- LAN allowlist (configurable, exact-IP match only) ---
 const LAN_ALLOW = (process.env.LAN_ALLOWLIST || process.env.LAN_ALLOW || '192.168.18.132')
@@ -131,7 +141,18 @@ const server = http.createServer(async (req, res) => {
     const onWifi = ips.some((a) => a.startsWith('192.168.'));
     const lan = await lanReachable(); // only ever connects to the allowlisted host
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', version: VERSION, onWifi, lanReachable: lan, lanAllowlist: LAN_ALLOW, localIps: ips, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({
+      ok: true,
+      service: 'homedroid-vpn-proxy',
+      version: VERSION,
+      onWifi,
+      lanReachable: lan,
+      lanAllowlist: LAN_ALLOW,
+      localIps: ips,
+      activeProxyHost: getActiveProxyHost(),
+      bore: boreState,
+      uptimeSec: Math.floor(process.uptime())
+    }));
     return;
   }
   if (req.url === '/diag' || req.url === '/__diag') {
@@ -179,15 +200,27 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { resolve({ ok: false, error: e.message }); }
     });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', version: VERSION, publicIp, tests, upnp, connectLog, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({
+      ok: true,
+      service: 'homedroid-vpn-proxy',
+      version: VERSION,
+      publicIp,
+      activeProxyHost: getActiveProxyHost(),
+      bore: boreState,
+      tests,
+      upnp,
+      connectLog,
+      uptimeSec: Math.floor(process.uptime())
+    }));
     return;
   }
   if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
     // No auth: Chrome fetches the PAC file directly, without proxy auth.
     // ?all=1 proxies everything; default proxies only the listed domains + dashboard.
     const all = req.url.includes('all=1');
+    const proxyTarget = getActiveProxyHost();
     const list = ['homedroid.bunthoeurn-dim.site', 'facebook.com', 'fbcdn.net', 'fb.com', 'whatismyip.com', 'api.ipify.org'];
-    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "${LAN_HOST}") return "HTTP ${PROXY_PUBLIC_HOST}";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "HTTP ${PROXY_PUBLIC_HOST}";\n  }\n  ${all ? `return "HTTP ${PROXY_PUBLIC_HOST}";` : 'return "DIRECT";'}\n}`;
+    const pac = `function FindProxyForURL(url, host) {\n  host = host.toLowerCase();\n  if (host === "${LAN_HOST}") return "PROXY ${proxyTarget}";\n  if (isPlainHostName(host)) return "DIRECT";\n  var list = ${JSON.stringify(list)};\n  for (var i = 0; i < list.length; i++) {\n    var d = list[i];\n    if (host === d || dnsDomainIs(host, "." + d) || shExpMatch(host, "*." + d)) return "PROXY ${proxyTarget}";\n  }\n  ${all ? `return "PROXY ${proxyTarget}";` : 'return "DIRECT";'}\n}`;
     res.writeHead(200, { 'Content-Type': 'application/x-ns-proxy-autoconfig' });
     res.end(pac);
     return;
@@ -202,13 +235,6 @@ const server = http.createServer(async (req, res) => {
   const headers = { ...req.headers };
   delete headers['proxy-authorization']; delete headers['authorization'];
   headers.host = target.host;
-  // Dial by hostname, AFTER the resolve-and-check above. Dialling the checked
-  // IP directly is stricter in theory (no DNS-rebinding window), but it breaks
-  // in practice: Node 24 rejects a Host header that differs from the dialled
-  // authority, and this sandbox's egress gate only permits hostname dials
-  // (IP dials get a plaintext block message the HTTP parser rejects). The
-  // check still blocks every literal private IP, localhost, and any hostname
-  // whose current resolution is private — the realistic SSRF cases.
   let p;
   try {
     p = http.request({ host: target.hostname, port: target.port || 80, path: target.pathname + target.search, method: req.method, headers }, (pr) => {
@@ -252,4 +278,7 @@ server.on('connect', async (req, socket, head) => {
   socket.on('error', () => upstream.destroy());
 });
 
-server.listen(PORT, '0.0.0.0', () => console.log(`homedroid-vpn-proxy ${VERSION} listening on ${PORT}`));
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`homedroid-vpn-proxy ${VERSION} listening on ${PORT}`);
+  startBoreSupervisor(PORT);
+});
