@@ -36,6 +36,8 @@ function lanReachable() {
     s.on('timeout', () => { s.destroy(); resolve(false); });
   });
 }
+const connectLog = []; // last 20 CONNECT attempts, for diagnosing tunnel vs auth vs upstream
+function logConnect(entry) { connectLog.unshift({ ...entry, at: new Date().toISOString() }); if (connectLog.length > 20) connectLog.pop(); }
 const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/__health') {
     const ifs = os.networkInterfaces();
@@ -69,7 +71,7 @@ const server = http.createServer(async (req, res) => {
       testConnect('example.com', 443),
     ]);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, uptimeSec: Math.floor(process.uptime()) }));
+    res.end(JSON.stringify({ ok: true, service: 'homedroid-vpn-proxy', publicIp, tests, connectLog, uptimeSec: Math.floor(process.uptime()) }));
     return;
   }
   if (req.url === '/proxy.pac' || req.url.startsWith('/proxy.pac?')) {
@@ -105,14 +107,15 @@ server.on('connect', (req, socket, head) => {
   // Auth for CONNECT: header is proxy-authorization
   const h = req.headers['proxy-authorization'] || '';
   const expected = 'Basic ' + Buffer.from(USER + ':' + PASS).toString('base64');
-  if (h !== expected) { socket.write('HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm="Homedroid VPN"\r\n\r\n'); socket.end(); return; }
-  if (isPrivateIp(host)) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.end(); return; }
+  if (h !== expected) { logConnect({ host, port, result: '407 auth missing/wrong', hadAuth: !!h }); socket.write('HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm="Homedroid VPN"\r\n\r\n'); socket.end(); return; }
+  if (isPrivateIp(host)) { logConnect({ host, port, result: '403 private blocked' }); socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.end(); return; }
   const upstream = net.connect({ host, port }, () => {
+    logConnect({ host, port, result: '200 established' });
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) upstream.write(head);
     socket.pipe(upstream); upstream.pipe(socket);
   });
-  upstream.on('error', () => { socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); socket.end(); });
+  upstream.on('error', (e) => { logConnect({ host, port, result: '502 upstream error: ' + e.message }); socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); socket.end(); });
   socket.on('error', () => upstream.destroy());
 });
 server.listen(PORT, '0.0.0.0', () => console.log(`homedroid-vpn-proxy listening on ${PORT}`));
