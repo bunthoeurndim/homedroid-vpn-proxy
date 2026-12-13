@@ -1,4 +1,4 @@
-// Homedroid VPN 2.0.1 — HTTPS proxy via Tailscale Funnel.
+// Homedroid VPN 2.1.0 — HTTPS proxy via Tailscale Funnel.
 // Chrome speaks TLS to the Funnel hostname; Funnel terminates TLS on the
 // Pixel and forwards to the local Node proxy. No client app required.
 const DEFAULTS = {

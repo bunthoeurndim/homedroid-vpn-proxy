@@ -1,24 +1,117 @@
 <!doctype html>
 <meta charset="utf-8">
 <style>
-  body{width:330px;font:14px system-ui;padding:12px}
-  button{width:100%;padding:10px;margin:4px 0;border-radius:6px}
-  input,textarea{width:100%;box-sizing:border-box;margin:4px 0;padding:6px}
-  small{color:#666}.on{background:#1a7f37;color:#fff;border:0}.off{background:#eee;border:1px solid #ccc}
-  #status{margin:6px 0;word-break:break-word}
+  :root{
+    --bg:#ffffff; --fg:#1a1d21; --muted:#6b7280; --border:#e2e5ea;
+    --card:#f6f7f9; --accent:#6d28d9; --accent-fg:#ffffff;
+    --on:#15803d; --on-bg:#dcfce7; --off-bg:#f1f2f4;
+    --danger:#b91c1c; --input-bg:#ffffff;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#17191d; --fg:#eceef1; --muted:#9aa3af; --border:#2c3038;
+      --card:#1f2228; --accent:#8b5cf6; --on:#4ade80; --on-bg:#14301f;
+      --off-bg:#262a31; --danger:#f87171; --input-bg:#1f2228;
+    }
+  }
+  *{box-sizing:border-box}
+  body{width:340px;margin:0;padding:16px;background:var(--bg);color:var(--fg);
+       font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .logo{width:34px;height:34px;border-radius:9px;flex:none;display:grid;place-items:center;
+        background:linear-gradient(135deg,var(--accent),#2563eb);color:#fff}
+  .logo svg{width:19px;height:19px}
+  h1{font-size:15px;margin:0;font-weight:650}
+  .sub{font-size:11.5px;color:var(--muted)}
+  .pill{margin-left:auto;font-size:11px;font-weight:650;padding:3px 9px;border-radius:999px;
+        background:var(--off-bg);color:var(--muted);white-space:nowrap}
+  .pill.on{background:var(--on-bg);color:var(--on)}
+  .pill.err{background:var(--off-bg);color:var(--danger)}
+  #toggle{width:100%;padding:11px;border:0;border-radius:10px;font-size:14px;font-weight:650;
+          cursor:pointer;background:var(--accent);color:var(--accent-fg);transition:filter .15s}
+  #toggle:hover{filter:brightness(1.08)}
+  #toggle.on{background:var(--on);color:#fff}
+  #status{font-size:12px;color:var(--muted);margin:8px 2px 0;word-break:break-word;min-height:16px}
+  .seg{display:flex;background:var(--card);border:1px solid var(--border);border-radius:10px;
+       padding:3px;margin:14px 0 0;gap:3px}
+  .seg label{flex:1;text-align:center;padding:7px 4px;border-radius:8px;font-size:12.5px;
+             font-weight:600;color:var(--muted);cursor:pointer}
+  .seg input{display:none}
+  .seg label:has(input:checked){background:var(--bg);color:var(--fg);
+             box-shadow:0 1px 3px rgba(0,0,0,.14)}
+  section{margin-top:14px}
+  label.f{display:block;font-size:11.5px;font-weight:650;color:var(--muted);
+          text-transform:uppercase;letter-spacing:.04em;margin:10px 0 4px}
+  input[type=text],input[type=password],textarea{
+    width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:9px;
+    background:var(--input-bg);color:var(--fg);font:inherit;font-size:13.5px;outline:none}
+  input:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+  textarea{resize:vertical;min-height:58px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+  .row{display:flex;gap:8px}.row>*{flex:1}.row .port{flex:0 0 86px}
+  .passwrap{position:relative}
+  .passwrap button{position:absolute;right:4px;top:50%;transform:translateY(-50%);
+    border:0;background:none;color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;padding:5px 7px}
+  .actions{display:flex;gap:8px;margin-top:16px}
+  .actions button{flex:1;padding:10px;border-radius:10px;font-size:13.5px;font-weight:650;cursor:pointer}
+  #save{background:var(--fg);color:var(--bg);border:0}
+  #ip{background:var(--card);color:var(--fg);border:1px solid var(--border)}
+  .actions button:hover{filter:brightness(1.06)}
+  #ipOut{margin-top:10px;font-size:13px;min-height:18px}
+  #ipOut b{font-family:ui-monospace,Consolas,monospace}
+  #ipOut .bad{color:var(--danger)}
+  footer{margin-top:14px;padding-top:11px;border-top:1px solid var(--border);
+         font-size:11.5px;color:var(--muted)}
+  .hidden{display:none}
 </style>
-<h3>Homedroid VPN 2.0.0</h3>
-<div id="status">…</div>
+<header>
+  <div class="logo" aria-hidden="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><path d="m9 11.5 2 2 4-4.5"/></svg>
+  </div>
+  <div>
+    <h1>Homedroid VPN</h1>
+    <div class="sub">Home internet, from anywhere</div>
+  </div>
+  <span id="pill" class="pill">OFF</span>
+</header>
+
 <button id="toggle" class="off">Turn ON</button>
-<label><input type="radio" name="mode" value="all" checked> All Chrome traffic</label><br>
-<label><input type="radio" name="mode" value="specific"> Specific domains only</label>
-<textarea id="domains" rows="3" placeholder="one domain per line, e.g. facebook.com"></textarea>
-<input id="proxyHost" type="text" placeholder="Funnel host, e.g. homedroid.tailnet-name.ts.net">
-<input id="proxyPort" type="text" placeholder="Port (8443)">
-<input id="user" type="text" placeholder="Proxy username">
-<input id="pass" type="password" placeholder="Proxy password">
-<button id="save">Save</button>
-<button id="ip">Check my exit IP</button>
+<div id="status">…</div>
+
+<div class="seg" role="radiogroup" aria-label="Proxy mode">
+  <label><input type="radio" name="mode" value="all" checked>All Chrome traffic</label>
+  <label><input type="radio" name="mode" value="specific">Specific domains</label>
+</div>
+
+<section id="domainsSection" class="hidden">
+  <label class="f" for="domains">Domains via proxy (one per line)</label>
+  <textarea id="domains" rows="3" placeholder="facebook.com&#10;youtube.com"></textarea>
+</section>
+
+<section>
+  <div class="row">
+    <div>
+      <label class="f" for="proxyHost">Funnel host</label>
+      <input id="proxyHost" type="text" placeholder="homedroid.tailnet.ts.net" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="port">
+      <label class="f" for="proxyPort">Port</label>
+      <input id="proxyPort" type="text" inputmode="numeric" placeholder="8443">
+    </div>
+  </div>
+  <label class="f" for="user">Username</label>
+  <input id="user" type="text" placeholder="Proxy username" autocomplete="off" spellcheck="false">
+  <label class="f" for="pass">Password</label>
+  <div class="passwrap">
+    <input id="pass" type="password" placeholder="Proxy password">
+    <button id="showPass" type="button" aria-label="Show password">Show</button>
+  </div>
+</section>
+
+<div class="actions">
+  <button id="save">Save</button>
+  <button id="ip">Check exit IP</button>
+</div>
 <div id="ipOut"></div>
-<small>Traffic goes Chrome → Tailscale Funnel (TLS) → your Pixel → home internet. No other app needed.</small>
+
+<footer>Chrome → Tailscale Funnel (TLS) → your Pixel → home internet. No other app needed.</footer>
 <script src="popup.js"></script>
