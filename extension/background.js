@@ -1,4 +1,4 @@
-// Homedroid VPN 2.0.0 — HTTPS proxy via Tailscale Funnel.
+// Homedroid VPN 2.0.1 — HTTPS proxy via Tailscale Funnel.
 // Chrome speaks TLS to the Funnel hostname; Funnel terminates TLS on the
 // Pixel and forwards to the local Node proxy. No client app required.
 const DEFAULTS = {
@@ -70,14 +70,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'applyProxy') { applyProxy().then(() => sendResponse({ ok: true })); return true; }
   return false;
 });
-chrome.webRequest.onAuthRequired.addListener(async (details) => {
-  if (!details.isProxy) return {};
-  const s = { ...DEFAULTS, ...(await chrome.storage.local.get(DEFAULTS)) };
-  // Only answer challenges from our own proxy host — never hand the
-  // password to some other proxy that happens to ask.
-  const challenger = (details.challenger && details.challenger.host || '').toLowerCase();
-  if (!s.pass || challenger !== (s.proxyHost || '').trim().toLowerCase()) return { cancel: true };
-  return { authCredentials: { username: s.user, password: s.pass } };
+// NOTE: Chrome does not support returning a Promise from this listener;
+// with 'asyncBlocking' the response must go through the callback argument.
+chrome.webRequest.onAuthRequired.addListener((details, callback) => {
+  if (!details.isProxy) { callback({}); return; }
+  chrome.storage.local.get(DEFAULTS).then((stored) => {
+    const s = { ...DEFAULTS, ...stored };
+    // Only answer challenges from our own proxy host — never hand the
+    // password to some other proxy that happens to ask.
+    const challenger = (details.challenger && details.challenger.host || '').toLowerCase();
+    if (!s.pass || challenger !== (s.proxyHost || '').trim().toLowerCase()) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({ authCredentials: { username: s.user, password: s.pass } });
+  }).catch(() => callback({ cancel: true }));
 }, { urls: ['<all_urls>'] }, ['asyncBlocking']);
 chrome.proxy.onProxyError.addListener((d) => console.warn('proxy error:', d && d.error));
 chrome.storage.onChanged.addListener((changes, area) => {
