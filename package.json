@@ -1,13 +1,13 @@
 {
-  "description": "Homedroid VPN forward proxy: HTTP + CONNECT, Basic Auth, configurable LAN allowlist (default 192.168.18.132)",
+  "name": "homedroid-vpn-proxy",
+  "version": "2.0.0",
+  "description": "Hardened HTTP/CONNECT forward proxy for HomeDroid behind Tailscale Funnel. Zero dependencies.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "true"
+  },
   "engines": {
     "node": ">=18"
-  },
-  "main": "server.js",
-  "name": "homedroid-vpn-proxy",
-  "scripts": {
-    "build": "node scripts/install-bore.js",
-    "start": "node server.js"
-  },
-  "version": "1.2.0"
+  }
 }

@@ -1,58 +1,114 @@
-# homedroid-vpn-proxy
+# HomeDroid Funnel Proxy
 
-Forward proxy for the Homedroid VPN Chrome extension. Node, zero dependencies.
+Route all Chrome traffic through your home internet, from anywhere.
+Free, no app on client devices — only the Chrome extension in `extension/`.
 
-- Proxy server v1.2.0 (`server.js`): HTTP proxy + CONNECT for HTTPS, Basic Auth
-- Chrome extension v1.1.0 (`extension/`): All traffic or specific domains, configurable proxy host/port, Sync Endpoint
-- Public internet is allowed; private/loopback/link-local destinations are blocked (403) unless the exact IP is on the LAN allowlist (default: only `192.168.18.132`, the Homedroid dashboard)
-- `GET /health`, `/diag` and `/proxy.pac` need no auth (diagnostics + PAC fetch cannot do proxy auth)
-
-## Proxy server
-
-```sh
-npm start   # node server.js, listens on $PORT (default 8899)
+```
+Chrome + extension ──TLS (HTTPS proxy)──▶ Tailscale Funnel relay
+                                              │ encrypted, outbound-only
+                                              ▼
+Pixel 6 Pro / HomeDroid: tailscaled terminates TLS ──▶ Node proxy 127.0.0.1:8900
+                                              │
+                                              ▼
+                                        home internet ──▶ websites
 ```
 
-### Environment variables
+Why this works behind CGNAT: the phone dials *out* to Tailscale; nothing
+inbound to your home network is required, and your dynamic IP does not matter.
 
-Set these at deployment creation — a Homedroid redeploy does **not** refresh env vars, so set them before the first deploy.
+## What changed vs the old setup
 
-| Variable | Default | Notes |
-|---|---|---|
-| `PORT` | `8899` | Port the proxy listens on. |
-| `PROXY_USER` | `naomi` | Basic Auth username. |
-| `PROXY_PASS` | *(required)* | Basic Auth password. The server exits if it is empty. Never commit it — keep it in your credentials file / deployment env only. |
-| `LAN_ALLOWLIST` | `192.168.18.132` | Comma-separated list of LAN IPs the proxy may reach, e.g. `192.168.18.132,192.168.18.100`. Every other private address is blocked. |
-| `PROXY_PUBLIC_HOST` | `vpn.bunthoeurn-dim.site:80` | Host:port the PAC file points browsers at. |
+- Extension now uses the **https** proxy scheme (TLS to Funnel), not plain http.
+- Server: `/diag` and `/proxy.pac` removed; `/health` requires auth and returns
+  almost nothing. Rate-delayed auth failures, connection cap, connect/idle
+  timeouts, destination-port allowlist, complete private/CGNAT/reserved range
+  blocking (IPv4 + IPv6 + mapped forms), DNS-rebinding-safe dialing, redacted logs.
+- Extension only answers proxy auth challenges from your own Funnel hostname,
+  and sets Chrome's WebRTC policy to `disable_non_proxied_udp` while ON so
+  WebRTC cannot leak your real IP around the proxy.
+- Bore is gone. Cloudflare Tunnel is untouched (keep it for the dashboard).
 
-Auth is checked before any upstream or LAN socket is opened, on both CONNECT and plain HTTP requests. Missing or wrong credentials get `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="Homedroid"`.
+## Setup — do this when the phone is with you
 
-### Deploy on Homedroid
+### 1. Back up first
+- In HomeDroid, note your current proxy deployment settings and env vars.
+- Keep the old extension folder; you can reinstall it to roll back.
+- Rollback at any point: turn Funnel off (step 5) and toggle the extension OFF.
 
-- Deployment: Node.js, port `8899`, start `npm start`, auto-redeploy ON.
-- Tunnel: Cloudflare Tunnel `homedroid`, `vpn.bunthoeurn-dim.site -> http://localhost:8899`.
-- Check: `curl https://vpn.bunthoeurn-dim.site/health` — expect `{"ok":true,"version":"1.2.0",...}`.
+### 2. Deploy the hardened server on HomeDroid
+- Create/update the Node deployment with `server.js` + `package.json` (repo root),
+  start command `npm start`, port `8899`.
+- Environment variables (set before first deploy; redeploys may not refresh them):
+  - `PROXY_USER` — pick a username
+  - `PROXY_PASS` — strong random password, 24+ characters. Never commit it.
+  - `LAN_ALLOWLIST` — your dashboard IP, e.g. `192.168.18.132` (optional)
+  - Leave `BIND` unset (defaults to `127.0.0.1`, reachable only via Funnel).
+- On the phone/LAN, verify: `curl -u USER:PASS http://127.0.0.1:8899/health`
+  → `{"ok":true,...}`. Without credentials it must return 401.
 
-Known limitation: Cloudflare Tunnel's HTTP ingress does not forward CONNECT, so HTTPS sites through the tunnel may fail even though the proxy itself is fine. Direct / LAN use is unaffected.
+### 3. Enable Tailscale + Funnel prerequisites
+- HomeDroid dashboard → enable the **Tailscale** module, follow the login link,
+  name the device e.g. `homedroid`.
+- Tailscale admin console → **DNS**: enable MagicDNS and **HTTPS Certificates**.
+- Tailscale admin console → **Access controls**: ensure the policy contains
+  `"nodeAttrs": [{ "target": ["autogroup:member"], "attr": ["funnel"] }]`
+  (the CLI may add this for you).
 
-## Chrome extension
+### 4. Start Funnel to the proxy
+In an SSH session to the phone (phone shell, not Alpine):
+```sh
+tailscale status
+tailscale funnel --bg --tls-terminated-tcp=8443 tcp://127.0.0.1:8899
+tailscale funnel status
+```
+Note the hostname, e.g. `homedroid.your-tailnet.ts.net`. Keep it private —
+anyone who knows it can *attempt* proxy auth (your password is the lock).
 
-`extension/` is a Manifest V3 unpacked extension: popup On/Off, All traffic vs Specific domains, editable domain list, Homedroid dashboard button, exit-IP check.
+### 5. Test before installing the extension
+From a laptop on a phone hotspot (not home Wi-Fi):
+```sh
+curl --proxy https://homedroid.your-tailnet.ts.net:8443 \
+     --proxy-user USER:PASS https://api.ipify.org
+```
+Expect your **home** public IP. Wrong password must fail with 407.
+To turn Funnel off: `tailscale funnel --tls-terminated-tcp=8443 tcp://127.0.0.1:8899 off`
 
-- **Proxy Host / Proxy Port** (popup): the proxy to use, saved in `chrome.storage.local`. Blank host = `vpn.bunthoeurn-dim.site`, blank port = `80`. Both modes use this host:port.
-- **Endpoint JSON URL + Sync Endpoint** (popup, optional): fetches `{"host":"...","port":12345}` (plain or Gist-wrapped) on click, and on toggle ON when set. Updates the stored host/port and re-applies the proxy.
-- **Password**: enter once per Chrome in the popup. It is sent to the proxy via `webRequest.onAuthRequired` only.
+### 6. Install the extension
+- `chrome://extensions` → Developer mode ON → **Remove** the old Homedroid VPN
+  extension (Reload keeps a stale service worker) → **Load unpacked** → select
+  the `extension/` folder.
+- Popup: enter Funnel host, port `8443`, username, password → **Save** → **Turn ON**
+  (All Chrome traffic) → **Check my exit IP** must show your home IP.
 
-### Install / update to v1.1.0
+## Test checklist
+1. `https://example.com` and a heavy site (video, images) load with proxy ON.
+2. Large download completes; many tabs at once work (concurrency).
+3. Wrong password in popup → browsing fails closed (no direct fallback in All mode).
+4. Toggle OFF → exit IP returns to the local network's IP; WebRTC policy restored.
+5. Restart HomeDroid and the phone → check `tailscale funnel status` still shows
+   the mapping and browsing still works (persistence is the main unknown).
+6. Turn phone Wi-Fi off/on → tunnel recovers without manual steps.
+7. DNS leak test site: resolver should appear to be your home ISP's / phone's.
+8. WebRTC leak test site: no non-proxied UDP candidates while ON.
 
-Chrome Reload does **not** load a new service-worker version. To update:
+## Troubleshooting
+- **Every site returns 403 through the proxy:** check what DNS the phone uses.
+  The server blocks private/reserved destination addresses, including the
+  198.18.0.0/15 "fake-IP" range some DNS filters return. If your home DNS
+  returns fake IPs, point the phone at a normal resolver (e.g. your ISP's or
+  1.1.1.1) instead of weakening the SSRF checks.
+- **Extension ON but nothing loads:** confirm `tailscale funnel status` on the
+  phone, then re-run the Step 5 curl test. If curl works but Chrome does not,
+  re-check host/port/password in the popup and that the old extension was
+  fully removed before loading the new one.
 
-1. Open `chrome://extensions`.
-2. **Remove** the old Homedroid VPN extension (do not just Reload it — that keeps the stale service worker).
-3. Developer mode ON → **Load unpacked** → select the `extension/` folder.
-4. Open the popup, re-enter the proxy password, and set Proxy Host/Port if yours differs from the default.
-
-## Test
-
-- `curl https://vpn.bunthoeurn-dim.site/health`
-- With the extension ON (All mode): visit `https://example.com`, check the exit IP is the home IP (`Check my exit IP` in the popup uses `api.ipify.org`).
+## Honest limitations
+- This proxies Chrome's HTTP/HTTPS/WebSocket traffic. Other apps, and UDP
+  (except WebRTC, which is blocked from bypassing), are not covered. Chrome
+  falls back from HTTP/3/QUIC to TCP when a proxy is set.
+- Funnel bandwidth limits are unpublished and non-configurable; if downloads
+  feel throttled, that is the likely cause. Fallback plan: free Oracle VPS
+  (Osaka) + chisel relay once a signup card is available.
+- Funnel only listens on 443/8443/10000 and only under your `ts.net` name.
+- The proxy password is stored in `chrome.storage.local` on each client Chrome,
+  as with the previous extension. Use a unique password for this proxy only.
