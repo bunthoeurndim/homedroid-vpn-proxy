@@ -19,7 +19,7 @@ const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
 
-const VERSION = '2.0.0-funnel';
+const VERSION = '2.0.1-funnel';
 const PORT = parseInt(process.env.PORT || '8899', 10);
 const BIND = process.env.BIND || '127.0.0.1';
 const USER = process.env.PROXY_USER || '';
@@ -170,6 +170,7 @@ function stripHop(headers) {
   return out;
 }
 
+const upstreamAgent = new http.Agent({ keepAlive: true, maxSockets: 64, scheduling: 'fifo' });
 const server = http.createServer(async (req, res) => {
   // Minimal authenticated health check. No /diag, no PAC, no public info.
   if (req.url === '/health') {
@@ -206,6 +207,7 @@ const server = http.createServer(async (req, res) => {
   let upstreamReq;
   try {
     upstreamReq = http.request({
+      agent: upstreamAgent,
       host: target.hostname, port, path: target.pathname + target.search,
       method: req.method, headers,
       // Dial the exact IP we validated (no DNS rebinding) while keeping the
@@ -238,6 +240,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('connect', async (req, socket, head) => {
+  socket.setNoDelay(true);
   socket.on('error', () => {});
   if (activeConnections >= MAX_CONNECTIONS) {
     socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n');
@@ -262,7 +265,8 @@ server.on('connect', async (req, socket, head) => {
   let established = false;
   let counted = true;
   const release = () => { if (counted) { counted = false; activeConnections--; } };
-  const upstream = net.connect({ host: ip, port });
+  const upstream = net.connect({ host: ip, port, readableHighWaterMark: 1024 * 1024 });
+  upstream.setNoDelay(true);
   upstream.setTimeout(CONNECT_TIMEOUT_MS);
   upstream.once('timeout', () => upstream.destroy(new Error('connect timeout')));
   upstream.once('connect', () => {
